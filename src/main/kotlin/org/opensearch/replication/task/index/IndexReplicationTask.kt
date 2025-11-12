@@ -92,6 +92,7 @@ import org.opensearch.persistent.PersistentTasksCustomMetadata.PersistentTask
 import org.opensearch.persistent.PersistentTasksNodeService
 import org.opensearch.persistent.PersistentTasksService
 import org.opensearch.replication.ReplicationException
+import org.opensearch.action.admin.indices.delete.DeleteIndexAction
 import org.opensearch.replication.MappingNotAvailableException
 import org.opensearch.replication.ReplicationPlugin.Companion.REPLICATION_INDEX_TRANSLOG_PRUNING_ENABLED_SETTING
 import org.opensearch.core.rest.RestStatus
@@ -106,6 +107,9 @@ import kotlin.coroutines.resumeWithException
 import kotlin.coroutines.suspendCoroutine
 import kotlin.streams.toList
 import org.opensearch.cluster.DiffableUtils
+import org.opensearch.replication.action.stop.StopIndexReplicationRequest
+import org.opensearch.replication.ReplicationPlugin
+import org.opensearch.replication.action.stop.StopIndexReplicationAction
 
 open class IndexReplicationTask(id: Long, type: String, action: String, description: String,
                            parentTask: TaskId,
@@ -135,6 +139,7 @@ open class IndexReplicationTask(id: Long, type: String, action: String, descript
     private val retentionLeaseHelper = RemoteClusterRetentionLeaseHelper(clusterService.clusterName.value(), clusterService.state().metadata.clusterUUID(), remoteClient)
     private var shouldCallEvalMonitoring = true
     private var updateSettingsContinuousFailCount = 0
+    private var isLeaderIndexDeleted = false
     private var updateAliasContinousFailCount = 0
 
     private var metadataUpdate :MetadataUpdate? = null
@@ -222,8 +227,18 @@ open class IndexReplicationTask(id: Long, type: String, action: String, descript
                                     updateMetadata()
                                 }
                                 is FailedState -> {
-                                    // Try pausing first if we get Failed state. This returns failed state if pause failed
-                                    pauseReplication(state)
+                                    // Try pausing or stopping if we get Failed state based on settings.
+                                    // If index deletion replication is turned on in the settings and leader index is
+                                    // not available then stop the replication, otherwise pause the replication.
+                                    // This returns failed state if pause or stop failed
+                                    if (replicationSettings.replicateIndexDeletion
+                                        && state.errorMsg.contains("org.opensearch.index.IndexNotFoundException - \"no such index ["
+                                                + leaderIndex.name + "]\"")) {
+                                        isLeaderIndexDeleted = true
+                                        stopReplication(state)
+                                    } else {
+                                        pauseReplication(state)
+                                    }
                                 }
                                 else -> {
                                     state
@@ -698,6 +713,50 @@ open class IndexReplicationTask(id: Long, type: String, action: String, descript
         return failedShardTasks
     }
 
+    private suspend fun stopReplication(state: FailedState): IndexReplicationState {
+        try {
+            log.info("Going to initiate stop of index $followerIndexName due to deletion of corresponding leader index ${leaderIndex.name}")
+            val stopReplicationResponse = client.suspendExecute(
+                replicationMetadata,
+                StopIndexReplicationAction.INSTANCE, StopIndexReplicationRequest(followerIndexName),
+                defaultContext = true
+            )
+            if (!stopReplicationResponse.isAcknowledged) {
+                throw ReplicationException(
+                    "Failed to gracefully stop replication after deletion of leader index. " +
+                            "Replication tasks may need to be stopped manually and deleted follower index."
+                )
+            }
+        } catch (e: CancellationException) {
+            log.error("Encountered CancellationException while stopping $followerIndexName, ignoring it", e)
+        } catch (e: Exception) {
+            log.error("Encountered exception while stopping $followerIndexName", e)
+            return FailedState(state.failedShards,
+                "Stop failed with \"${e.message}\". Original failure for initiating stop - ${state.errorMsg}")
+        }
+        return CompletedState
+    }
+
+    private suspend fun deleteIndex() {
+        try {
+            log.info("Going to initiate deletion of index $followerIndexName due to deletion of corresponding leader index ${leaderIndex.name}")
+            val deleteIndexResponse = client.suspendExecute(
+                replicationMetadata,
+                DeleteIndexAction.INSTANCE, DeleteIndexRequest(followerIndexName),
+                defaultContext = true
+            )
+            if (!deleteIndexResponse.isAcknowledged) {
+                throw ReplicationException(
+                    "Failed to gracefully delete the follower index after deletion of the leader index. " +
+                            "Follower index may need to be deleted manually."
+                )
+            }
+        } catch (e: Exception) {
+            log.error("Encountered exception while deleting $followerIndexName", e)
+            throw e
+        }
+    }
+
     override suspend fun cleanup() {
         // If the task is already running on the other node,
         // OpenSearch persistent task framework cancels any stale tasks on the old nodes.
@@ -717,6 +776,12 @@ open class IndexReplicationTask(id: Long, type: String, action: String, descript
                 log.info("Task is cancelled. Moving the index to auto-pause state")
                 client.execute(PauseIndexReplicationAction.INSTANCE,
                         PauseIndexReplicationRequest(followerIndexName, TASK_CANCELLATION_REASON))
+            }
+
+            // Deleting the follower index if replication is stopped because of leader index deletion
+            if (clusterService.clusterSettings.get(ReplicationPlugin.REPLICATION_REPLICATE_INDEX_DELETION)
+                && currentTaskState.state == ReplicationState.COMPLETED && isLeaderIndexDeleted)  {
+                deleteIndex()
             }
         }
 
